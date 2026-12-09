@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>메이플 화면 감지 — 룬 & 매크로 방지 알람</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      padding: 20px;
+      background: #1e1e1e;
+      color: #fff;
+      line-height: 1.5;
+    }
+    .controls, .tune-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .tune-bar {
+      padding: 10px 12px;
+      background: #262626;
+      border: 1px solid #444;
+      border-radius: 8px;
+    }
+    button, select, input {
+      padding: 7px 12px;
+      font-size: 13px;
+      border-radius: 6px;
+      border: 1px solid #555;
+      background: #2f2f2f;
+      color: #fff;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #3d3d3d; }
+    input[type="number"] { width: 72px; }
+    .layout {
+      margin-top: 14px;
+      display: flex;
+      gap: 24px;
+      flex-wrap: wrap;
+      align-items: flex-start;
+    }
+    .sub-layout {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .stage-wrap {
+      position: relative;
+      width: 640px;
+      height: 360px;
+      border: 2px solid #555;
+      background: #000;
+      user-select: none;
+    }
+    #screenVideo {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+    #minimapCanvas, #alertCanvas {
+      border: 2px solid #4ea1ff;
+      background: #000;
+      display: block;
+    }
+    #alertCanvas { border-color: #ff6b6b; }
+    .info {
+      font-size: 13px;
+      color: #ccc;
+      margin-top: 6px;
+    }
+  </style>
+</head>
+<body>
+  <h2>메이플스토리 화면 감지 — 미니맵 룬 &amp; 전체 화면 매크로 방지 알람</h2>
+
+  <div class="controls">
+    <label>
+      화면 모드:
+      <select id="modeSelect">
+        <option value="window">창모드</option>
+        <option value="fullscreen">전체모드</option>
+      </select>
+    </label>
+
+    <button type="button" id="startBtn">화면 공유 시작</button>
+    <button type="button" id="stopBtn">화면 공유 중지</button>
+    <button type="button" id="testRuneAlarmBtn">룬 알람 테스트</button>
+    <button type="button" id="testMacroAlarmBtn">경고 알람 테스트</button>
+    <button type="button" id="resetRoiBtn">미니맵 영역 초기화</button>
+  </div>
+
+  <div class="tune-bar">
+    <label>
+      룬 쿨다운(초):
+      <input type="number" id="runeCooldownInput" min="1" max="120" value="10" />
+    </label>
+    <label>
+      전체 변화 민감도(%):
+      <input type="number" id="alertThresholdInput" min="3" max="90" value="25" />
+    </label>
+    <label>
+      경고 쿨다운(초):
+      <input type="number" id="alertCooldownInput" min="1" max="60" value="4" />
+    </label>
+  </div>
+
+  <p id="status">상태: 대기 중</p>
+
+  <div class="layout">
+    <div>
+      <p>1. 공유 화면 — <strong>드래그해서 미니맵 영역 지정</strong></p>
+      <div class="stage-wrap">
+        <video id="screenVideo" autoplay muted playsinline></video>
+        <canvas id="overlayCanvas" width="640" height="360"></canvas>
+      </div>
+      <div class="info" id="roiInfo">지정된 미니맵 비율: 기본값</div>
+    </div>
+
+    <div class="sub-layout">
+      <div>
+        <p>2. 미니맵 — <strong>룬(보라색 마름모) 탐지</strong></p>
+        <canvas id="minimapCanvas" width="320" height="150"></canvas>
+        <div class="info" id="runeInfo">룬 탐지: 대기 중 | 마지막 알람: 없음</div>
+      </div>
+
+      <div>
+        <p>3. 전체 화면 감시 — <strong>랜덤 위치 매크로 방지 알람 변화 감지</strong></p>
+        <canvas id="alertCanvas" width="320" height="150"></canvas>
+        <div class="info" id="alertInfo">전체 화면 변화율: 0.0% | 마지막 경고: 없음</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const RUNE_MIN_SIZE = 8;
+    const RUNE_MAX_SIZE = 48;
+    const DEFAULT_MINIMAP_ROI = { x: 0.0, y: 0.0, w: 0.25, h: 0.25 };
+    const STORAGE_KEY = "maple_minimap_roi_by_mode_v1";
+
+    const modeSelect = document.getElementById("modeSelect");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const testRuneAlarmBtn = document.getElementById("testRuneAlarmBtn");
+    const testMacroAlarmBtn = document.getElementById("testMacroAlarmBtn");
+    const resetRoiBtn = document.getElementById("resetRoiBtn");
+    const statusText = document.getElementById("status");
+    const roiInfo = document.getElementById("roiInfo");
+    const runeInfo = document.getElementById("runeInfo");
+    const alertInfo = document.getElementById("alertInfo");
+
+    const runeCooldownInput = document.getElementById("runeCooldownInput");
+    const alertThresholdInput = document.getElementById("alertThresholdInput");
+    const alertCooldownInput = document.getElementById("alertCooldownInput");
+
+    const video = document.getElementById("screenVideo");
+    const overlay = document.getElementById("overlayCanvas");
+    const octx = overlay.getContext("2d");
+    const minimapCanvas = document.getElementById("minimapCanvas");
+    const mctx = minimapCanvas.getContext("2d");
+    const alertCanvas = document.getElementById("alertCanvas");
+    const actx = alertCanvas.getContext("2d");
+
+    let roiByMode = loadRoiByMode();
+    let isDragging = false;
+    let dragStart = null;
+    let draftRect = null;
+    let timerId = null;
+    let activeStream = null;
+    let lastRuneAlarmTime = 0;
+    let lastMacroAlarmTime = 0;
+    let prevAlertFrame = null;
+    let audioCtx = null;
+
+    function clearLoopAndStream() {
+      if (timerId) {
+        clearInterval(timerId);
+        timerId = null;
+      }
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+        activeStream = null;
+      }
+      prevAlertFrame = null;
+    }
+
+    function ensureAudioContext() {
+      if (!audioCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) audioCtx = new AudioCtx();
+      }
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+
+    function playRuneBeep() {
+      ensureAudioContext();
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      [880, 1174.66].forEach((freq, idx) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+        gain.gain.setValueAtTime(0.16, now + idx * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.15);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now + idx * 0.16);
+        osc.stop(now + idx * 0.16 + 0.16);
+      });
+    }
+
+    function playMacroBeep() {
+      ensureAudioContext();
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      [523.25, 523.25, 698.46].forEach((freq, idx) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+        gain.gain.setValueAtTime(0.14, now + idx * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.13);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now + idx * 0.14);
+        osc.stop(now + idx * 0.14 + 0.14);
+      });
+    }
+
+    function loadRoiByMode() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        return {
+          window: saved.window || { ...DEFAULT_MINIMAP_ROI },
+          fullscreen: saved.fullscreen || { ...DEFAULT_MINIMAP_ROI }
+        };
+      } catch {
+        return {
+          window: { ...DEFAULT_MINIMAP_ROI },
+          fullscreen: { ...DEFAULT_MINIMAP_ROI }
+        };
+      }
+    }
+
+    function saveRoiByMode() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(roiByMode)); } catch {}
+    }
+
+    function getCurrentMode() { return modeSelect.value; }
+    function getCurrentMinimapRoi() { return roiByMode[getCurrentMode()]; }
+
+    function updateRoiInfo() {
+      const r = getCurrentMinimapRoi();
+      const modeLabel = getCurrentMode() === "window" ? "창모드" : "전체모드";
+      roiInfo.textContent =
+        `[${modeLabel}] 비율 → X: ${(r.x * 100).toFixed(1)}%, Y: ${(r.y * 100).toFixed(1)}%, ` +
+        `너비: ${(r.w * 100).toFixed(1)}%, 높이: ${(r.h * 100).toFixed(1)}%`;
+    }
+
+    function getRenderedVideoRect() {
+      const boxW = overlay.width;
+      const boxH = overlay.height;
+      const vidW = video.videoWidth || boxW;
+      const vidH = video.videoHeight || boxH;
+      const boxRatio = boxW / boxH;
+      const vidRatio = vidW / vidH;
+      let drawW, drawH, offsetX, offsetY;
+      if (vidRatio > boxRatio) {
+        drawW = boxW;
+        drawH = boxW / vidRatio;
+        offsetX = 0;
+        offsetY = (boxH - drawH) / 2;
+      } else {
+        drawH = boxH;
+        drawW = boxH * vidRatio;
+        offsetX = (boxW - drawW) / 2;
+        offsetY = 0;
+      }
+      return { x: offsetX, y: offsetY, w: drawW, h: drawH };
+    }
+
+    function drawOverlay() {
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+      const vidRect = getRenderedVideoRect();
+      const r = getCurrentMinimapRoi();
+      const rx = vidRect.x + r.x * vidRect.w;
+      const ry = vidRect.y + r.y * vidRect.h;
+      const rw = r.w * vidRect.w;
+      const rh = r.h * vidRect.h;
+
+      octx.strokeStyle = "#00ff88";
+      octx.lineWidth = 2;
+      octx.strokeRect(rx, ry, rw, rh);
+      octx.fillStyle = "rgba(0, 255, 136, 0.12)";
+      octx.fillRect(rx, ry, rw, rh);
+
+      if (draftRect) {
+        octx.strokeStyle = "#ffd000";
+        octx.lineWidth = 2;
+        octx.setLineDash([6, 4]);
+        octx.strokeRect(draftRect.x, draftRect.y, draftRect.w, draftRect.h);
+        octx.setLineDash([]);
+      }
+    }
+
+    function getCanvasPos(canvasEl, evt) {
+      const rect = canvasEl.getBoundingClientRect();
+      return {
+        x: Math.floor((evt.clientX - rect.left) * (canvasEl.width / rect.width)),
+        y: Math.floor((evt.clientY - rect.top) * (canvasEl.height / rect.height))
+      };
+    }
+
+    overlay.addEventListener("mousedown", (evt) => {
+      isDragging = true;
+      dragStart = getCanvasPos(overlay, evt);
+      draftRect = { x: dragStart.x, y: dragStart.y, w: 0, h: 0 };
+    });
+
+    window.addEventListener("mousemove", (evt) => {
+      if (!isDragging || !dragStart) return;
+      const cur = getCanvasPos(overlay, evt);
+      draftRect = {
+        x: Math.min(dragStart.x, cur.x),
+        y: Math.min(dragStart.y, cur.y),
+        w: Math.abs(cur.x - dragStart.x),
+        h: Math.abs(cur.y - dragStart.y)
+      };
+      drawOverlay();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!isDragging || !draftRect) return;
+      isDragging = false;
+      const vidRect = getRenderedVideoRect();
+      const clampedX = Math.max(vidRect.x, Math.min(vidRect.x + vidRect.w, draftRect.x));
+      const clampedY = Math.max(vidRect.y, Math.min(vidRect.y + vidRect.h, draftRect.y));
+      const clampedRight = Math.max(vidRect.x, Math.min(vidRect.x + vidRect.w, draftRect.x + draftRect.w));
+      const clampedBottom = Math.max(vidRect.y, Math.min(vidRect.y + vidRect.h, draftRect.y + draftRect.h));
+      const wPx = clampedRight - clampedX;
+      const hPx = clampedBottom - clampedY;
+
+      if (wPx >= 8 && hPx >= 8 && vidRect.w > 0 && vidRect.h > 0) {
+        roiByMode[getCurrentMode()] = {
+          x: (clampedX - vidRect.x) / vidRect.w,
+          y: (clampedY - vidRect.y) / vidRect.h,
+          w: wPx / vidRect.w,
+          h: hPx / vidRect.h
+        };
+        saveRoiByMode();
+        updateRoiInfo();
+      }
+      draftRect = null;
+      drawOverlay();
+    });
+
+    stopBtn.addEventListener("click", () => {
+      clearLoopAndStream();
+      video.srcObject = null;
+      statusText.textContent = "상태: 화면 공유 중지됨";
+    });
+
+    testRuneAlarmBtn.addEventListener("click", () => {
+      playRuneBeep();
+      statusText.textContent = "상태: 룬 알람 소리 테스트 재생됨";
+    });
+
+    testMacroAlarmBtn.addEventListener("click", () => {
+      playMacroBeep();
+      statusText.textContent = "상태: 경고 알람 소리 테스트 재생됨";
+    });
+
+    modeSelect.addEventListener("change", () => {
+      updateRoiInfo();
+      drawOverlay();
+    });
+
+    resetRoiBtn.addEventListener("click", () => {
+      roiByMode[getCurrentMode()] = { ...DEFAULT_MINIMAP_ROI };
+      saveRoiByMode();
+      updateRoiInfo();
+      drawOverlay();
+    });
+
+    function isRunePurple(r, g, b) {
+      return r >= 165 && b >= 165 && g <= 135 && (r - g) >= 55 && (b - g) >= 55;
+    }
+
+    function findRuneDiamonds(data, width, height) {
+      const mask = new Uint8Array(width * height);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const idx = (y * width + x) * 4;
+          if (isRunePurple(data[idx], data[idx + 1], data[idx + 2])) {
+            mask[y * width + x] = 1;
+          }
+        }
+      }
+
+      const visited = new Uint8Array(width * height);
+      const matches = [];
+      const dirs = [
+        [1, 0], [-1, 0], [0, 1], [0, -1],
+        [1, 1], [1, -1], [-1, 1], [-1, -1]
+      ];
+
+      for (let startY = 0; startY < height; startY++) {
+        for (let startX = 0; startX < width; startX++) {
+          const startIdx = startY * width + startX;
+          if (!mask[startIdx] || visited[startIdx]) continue;
+
+          const queue = [[startX, startY]];
+          visited[startIdx] = 1;
+          let minX = startX, maxX = startX, minY = startY, maxY = startY;
+          let count = 0;
+          const pts = [];
+
+          while (queue.length > 0) {
+            const [cx, cy] = queue.shift();
+            count++;
+            pts.push([cx, cy]);
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+
+            for (const [dx, dy] of dirs) {
+              const nx = cx + dx;
+              const ny = cy + dy;
+              if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+              const nIdx = ny * width + nx;
+              if (mask[nIdx] && !visited[nIdx]) {
+                visited[nIdx] = 1;
+                queue.push([nx, ny]);
+              }
+            }
+          }
+
+          const boxW = maxX - minX + 1;
+          const boxH = maxY - minY + 1;
+          if (boxW < RUNE_MIN_SIZE || boxH < RUNE_MIN_SIZE || boxW > RUNE_MAX_SIZE || boxH > RUNE_MAX_SIZE) continue;
+
+          const aspect = boxW / boxH;
+          if (aspect < 0.65 || aspect > 1.45) continue;
+
+          const fillRatio = count / (boxW * boxH);
+          if (fillRatio < 0.35 || fillRatio > 0.85) continue;
+
+          const centerX = (minX + maxX) / 2;
+          const centerY = (minY + maxY) / 2;
+          const radiusX = Math.max(1, boxW / 2);
+          const radiusY = Math.max(1, boxH / 2);
+
+          let inDiamondCount = 0;
+          for (const [px, py] of pts) {
+            const manhattan = Math.abs(px - centerX) / radiusX + Math.abs(py - centerY) / radiusY;
+            if (manhattan <= 1.15) inDiamondCount++;
+          }
+
+          if (inDiamondCount / count >= 0.75) {
+            matches.push({ x: minX, y: minY, w: boxW, h: boxH });
+          }
+        }
+      }
+      return matches;
+    }
+
+    function detectRuneAndNotify() {
+      const w = minimapCanvas.width;
+      const h = minimapCanvas.height;
+      const imgDataObj = mctx.getImageData(0, 0, w, h);
+      const runes = findRuneDiamonds(imgDataObj.data, w, h);
+
+      mctx.strokeStyle = "#ffd000";
+      mctx.lineWidth = 2;
+      for (const r of runes) {
+        mctx.strokeRect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+      }
+
+      const cooldownMs = Math.max(1, Number(runeCooldownInput.value) || 10) * 1000;
+      const now = Date.now();
+      let alarmLabel = lastRuneAlarmTime ? new Date(lastRuneAlarmTime).toLocaleTimeString() : "없음";
+
+      if (runes.length > 0 && now - lastRuneAlarmTime >= cooldownMs) {
+        lastRuneAlarmTime = now;
+        playRuneBeep();
+        alarmLabel = new Date(now).toLocaleTimeString();
+      }
+      runeInfo.textContent = `룬 탐지: ${runes.length}개 | 마지막 알람: ${alarmLabel}`;
+    }
+
+    function detectMacroAlertAndNotify() {
+      const w = alertCanvas.width;
+      const h = alertCanvas.height;
+      const currentData = actx.getImageData(0, 0, w, h).data;
+
+      if (!prevAlertFrame) {
+        prevAlertFrame = new Uint8ClampedArray(currentData);
+        alertInfo.textContent = "전체 화면 변화율: 기준 프레임 저장됨 | 마지막 경고: 없음";
+        return;
+      }
+
+      const totalPixels = w * h;
+      let changedPixels = 0;
+      for (let i = 0; i < currentData.length; i += 8) {
+        const diff =
+          Math.abs(currentData[i] - prevAlertFrame[i]) +
+          Math.abs(currentData[i + 1] - prevAlertFrame[i + 1]) +
+          Math.abs(currentData[i + 2] - prevAlertFrame[i + 2]);
+        if (diff > 95) changedPixels += 2;
+      }
+      prevAlertFrame.set(currentData);
+
+      const changePct = (changedPixels / totalPixels) * 100;
+      const thresholdPct = Math.max(1, Number(alertThresholdInput.value) || 25);
+      const cooldownMs = Math.max(1, Number(alertCooldownInput.value) || 4) * 1000;
+      const now = Date.now();
+      let alertLabel = lastMacroAlarmTime ? new Date(lastMacroAlarmTime).toLocaleTimeString() : "없음";
+
+      if (changePct >= thresholdPct && now - lastMacroAlarmTime >= cooldownMs) {
+        lastMacroAlarmTime = now;
+        playMacroBeep();
+        alertLabel = new Date(now).toLocaleTimeString();
+      }
+      alertInfo.textContent =
+        `전체 화면 변화율: ${changePct.toFixed(1)}% (기준 ${thresholdPct}%) | 마지막 경고: ${alertLabel}`;
+    }
+
+    function renderFrames() {
+      if (!activeStream || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+      try {
+        const r = getCurrentMinimapRoi();
+        mctx.clearRect(0, 0, minimapCanvas.width, minimapCanvas.height);
+        mctx.drawImage(
+          video,
+          video.videoWidth * r.x,
+          video.videoHeight * r.y,
+          Math.max(1, video.videoWidth * r.w),
+          Math.max(1, video.videoHeight * r.h),
+          0, 0, minimapCanvas.width, minimapCanvas.height
+        );
+        detectRuneAndNotify();
+      } catch (e) {
+        console.error("미니맵 감지 오류:", e);
+      }
+
+      try {
+        actx.clearRect(0, 0, alertCanvas.width, alertCanvas.height);
+        actx.drawImage(
+          video,
+          0, 0, video.videoWidth, video.videoHeight,
+          0, 0, alertCanvas.width, alertCanvas.height
+        );
+        detectMacroAlertAndNotify();
+      } catch (e) {
+        console.error("전체 화면 감지 오류:", e);
+      }
+    }
+
+    startBtn.addEventListener("click", async () => {
+      statusText.textContent = "상태: 화면 공유 팝업 여는 중...";
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false
+        });
+
+        clearLoopAndStream();
+        activeStream = stream;
+        video.srcObject = stream;
+        video.onloadedmetadata = () => drawOverlay();
+
+        const modeLabel = getCurrentMode() === "window" ? "창모드" : "전체모드";
+        statusText.textContent = `상태: [${modeLabel}] 화면 공유 및 감지 중`;
+
+        timerId = setInterval(() => {
+          renderFrames();
+          if (!isDragging) drawOverlay();
+        }, 250);
+
+        const track = stream.getVideoTracks()[0];
+        if (track) {
+          track.addEventListener("ended", () => {
+            clearLoopAndStream();
+            video.srcObject = null;
+            statusText.textContent = "상태: 화면 공유 종료됨";
+          });
+        }
+      } catch (err) {
+        const name = err && err.name ? err.name : "Error";
+        const msg = err && err.message ? err.message : String(err);
+        statusText.textContent = `상태: 화면 공유 실패 (${name}: ${msg})`;
+      }
+    });
+
+    updateRoiInfo();
+    drawOverlay();
+  </script>
+</body>
+</html>
